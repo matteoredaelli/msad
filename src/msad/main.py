@@ -228,15 +228,40 @@ def rootdse(
 @_handle_errors
 def search(
     filter: str,
+    base: str | None = None,
+    scope: str = "subtree",
     limit: int = 2000,
+    page_size: int | None = None,
+    sort_by: str | None = None,
+    reverse: bool = False,
+    include_deleted: bool = False,
     domain: str | None = None,
     config_file: str | None = None,
     out_format: OutFormat = OutFormat.jsonl,
     attributes: list[str] | None = None,
 ):
-    """Search Active Directory with a raw LDAP filter."""
+    """Search Active Directory with a raw LDAP filter.
+
+    --scope is base, level or subtree. --sort-by orders the returned entries
+    by an attribute. --include-deleted also returns deleted objects.
+    """
     config, conn = _connect(domain, config_file)
-    result = msad.search(conn, config.base, filter, limit=limit, attributes=attributes)
+    try:
+        result = msad.search(
+            conn,
+            base or config.base,
+            filter,
+            limit=limit,
+            attributes=attributes,
+            scope=scope,
+            page_size=page_size,
+            sort_by=sort_by,
+            reverse=reverse,
+            include_deleted=include_deleted,
+        )
+    except ValueError as exc:
+        logging.error(str(exc))
+        raise typer.Exit(code=2) from exc
     print(_pprint(result, out_format))
 
 
@@ -1371,6 +1396,278 @@ def check_user(
     """Run all checks on a user (disabled, locked, password, memberships)."""
     config, conn = _connect(domain, config_file)
     result = list(msad.check_user(conn, config.base, user, max_age=max_age, groups=group))
+    print(_pprint(result, out_format))
+
+
+@app.command()
+@_handle_errors
+def disabled_users(
+    base: str | None = None,
+    limit: int = 2000,
+    domain: str | None = None,
+    config_file: str | None = None,
+    out_format: OutFormat = OutFormat.jsonl,
+    attributes: list[str] | None = None,
+):
+    """Find disabled user accounts (ACCOUNTDISABLE UAC flag)."""
+    config, conn = _connect(domain, config_file)
+    result = msad.disabled_users(conn, base or config.base, limit=limit, attributes=attributes)
+    print(_pprint(result, out_format))
+
+
+@app.command()
+@_handle_errors
+def locked_users(
+    base: str | None = None,
+    domain: str | None = None,
+    config_file: str | None = None,
+    out_format: OutFormat = OutFormat.jsonl,
+    attributes: list[str] | None = None,
+):
+    """Find locked-out user accounts (lockoutTime >= 1)."""
+    config, conn = _connect(domain, config_file)
+    result = msad.locked_users(conn, base or config.base, attributes=attributes)
+    print(_pprint(result, out_format))
+
+
+@app.command()
+@_handle_errors
+def never_expires_password(
+    base: str | None = None,
+    limit: int = 2000,
+    domain: str | None = None,
+    config_file: str | None = None,
+    out_format: OutFormat = OutFormat.jsonl,
+    attributes: list[str] | None = None,
+):
+    """Find users whose password never expires (DONT_EXPIRE_PASSWORD UAC flag)."""
+    config, conn = _connect(domain, config_file)
+    result = msad.never_expires_password(
+        conn, base or config.base, limit=limit, attributes=attributes
+    )
+    print(_pprint(result, out_format))
+
+
+@app.command()
+@_handle_errors
+def domain_controllers(
+    base: str | None = None,
+    limit: int = 2000,
+    domain: str | None = None,
+    config_file: str | None = None,
+    out_format: OutFormat = OutFormat.jsonl,
+    attributes: list[str] | None = None,
+):
+    """List domain controllers (computer accounts with SERVER_TRUST_ACCOUNT)."""
+    config, conn = _connect(domain, config_file)
+    result = msad.list_domain_controllers(
+        conn, base or config.base, limit=limit, attributes=attributes
+    )
+    print(_pprint(result, out_format))
+
+
+@app.command()
+@_handle_errors
+def empty_groups(
+    base: str | None = None,
+    limit: int = 2000,
+    domain: str | None = None,
+    config_file: str | None = None,
+    out_format: OutFormat = OutFormat.jsonl,
+    attributes: list[str] | None = None,
+):
+    """List groups with no direct members (audit)."""
+    config, conn = _connect(domain, config_file)
+    result = msad.list_empty_groups(conn, base or config.base, limit=limit, attributes=attributes)
+    print(_pprint(result, out_format))
+
+
+@app.command()
+@_handle_errors
+def sites(
+    limit: int = 0,
+    config_base: str | None = None,
+    domain: str | None = None,
+    config_file: str | None = None,
+    out_format: OutFormat = OutFormat.jsonl,
+    attributes: list[str] | None = None,
+):
+    """List AD sites from the Configuration NC (audit)."""
+    config, conn = _connect(domain, config_file)
+    result = msad.list_sites(
+        conn,
+        config.base,
+        config_base=config_base,
+        limit=limit,
+        attributes=attributes,
+    )
+    print(_pprint(result, out_format))
+
+
+@app.command()
+@_handle_errors
+def computer_os_summary(
+    base: str | None = None,
+    limit: int = 0,
+    domain: str | None = None,
+    config_file: str | None = None,
+    out_format: OutFormat = OutFormat.jsonl,
+):
+    """Count computer accounts grouped by operatingSystem (audit)."""
+    config, conn = _connect(domain, config_file)
+    result = msad.summarize_computer_os(conn, base or config.base, limit=limit)
+    print(_pprint(result, out_format))
+
+
+@app.command()
+@_handle_errors
+def get_dn(entry: str, domain: str | None = None, config_file: str | None = None):
+    """Resolve a sAMAccountName (or DN) to its distinguished name."""
+    config, conn = _connect(domain, config_file)
+    dn = msad.get_dn(conn, config.base, entry)
+    if dn is None:
+        print("not found")
+        raise typer.Exit(code=1)
+    print(dn)
+
+
+@app.command()
+@_handle_errors
+def password_changed_in_days(
+    user: str,
+    max_age: int = 90,
+    domain: str | None = None,
+    config_file: str | None = None,
+):
+    """Check whether a user's password is older than --max-age days. Prints true/false/not found."""
+    config, conn = _connect(domain, config_file)
+    _print_bool(msad.password_changed_in_days(conn, config.base, user, max_age=max_age))
+
+
+@app.command()
+@_handle_errors
+def unlock_user(user: str, domain: str | None = None, config_file: str | None = None):
+    """Unlock a locked-out user account (resets lockoutTime to 0)."""
+    config, conn = _connect(domain, config_file)
+    print(msad.unlock_user(conn, config.base, user))
+
+
+@app.command()
+@_handle_errors
+def unconstrained_delegation(
+    include_domain_controllers: bool = False,
+    base: str | None = None,
+    limit: int = 2000,
+    domain: str | None = None,
+    config_file: str | None = None,
+    out_format: OutFormat = OutFormat.jsonl,
+    attributes: list[str] | None = None,
+):
+    """Risk: find accounts trusted for unconstrained delegation (DCs excluded by default)."""
+    config, conn = _connect(domain, config_file)
+    result = msad.find_unconstrained_delegation(
+        conn,
+        base or config.base,
+        limit=limit,
+        attributes=attributes,
+        include_domain_controllers=include_domain_controllers,
+    )
+    print(_pprint(result, out_format))
+
+
+@app.command()
+@_handle_errors
+def constrained_delegation(
+    base: str | None = None,
+    limit: int = 2000,
+    domain: str | None = None,
+    config_file: str | None = None,
+    out_format: OutFormat = OutFormat.jsonl,
+    attributes: list[str] | None = None,
+):
+    """Risk: find accounts with constrained delegation (msDS-AllowedToDelegateTo)."""
+    config, conn = _connect(domain, config_file)
+    result = msad.find_constrained_delegation(
+        conn, base or config.base, limit=limit, attributes=attributes
+    )
+    print(_pprint(result, out_format))
+
+
+@app.command()
+@_handle_errors
+def rbcd(
+    base: str | None = None,
+    limit: int = 2000,
+    domain: str | None = None,
+    config_file: str | None = None,
+    out_format: OutFormat = OutFormat.jsonl,
+    attributes: list[str] | None = None,
+):
+    """Risk: find objects with resource-based constrained delegation configured."""
+    config, conn = _connect(domain, config_file)
+    result = msad.find_rbcd(conn, base or config.base, limit=limit, attributes=attributes)
+    print(_pprint(result, out_format))
+
+
+@app.command()
+@_handle_errors
+def computers_without_laps(
+    include_domain_controllers: bool = False,
+    base: str | None = None,
+    limit: int = 2000,
+    domain: str | None = None,
+    config_file: str | None = None,
+    out_format: OutFormat = OutFormat.jsonl,
+    attributes: list[str] | None = None,
+):
+    """Risk: find enabled computers with no LAPS expiration time (not covered by LAPS)."""
+    config, conn = _connect(domain, config_file)
+    result = msad.find_computers_without_laps(
+        conn,
+        base or config.base,
+        limit=limit,
+        attributes=attributes,
+        include_domain_controllers=include_domain_controllers,
+    )
+    print(_pprint(result, out_format))
+
+
+@app.command()
+@_handle_errors
+def managed_service_accounts(
+    kind: str | None = None,
+    base: str | None = None,
+    limit: int = 2000,
+    domain: str | None = None,
+    config_file: str | None = None,
+    out_format: OutFormat = OutFormat.jsonl,
+    attributes: list[str] | None = None,
+):
+    """Find gMSA/sMSA accounts (--kind gmsa|msa; both by default)."""
+    config, conn = _connect(domain, config_file)
+    try:
+        result = msad.find_managed_service_accounts(
+            conn, base or config.base, kind=kind, limit=limit, attributes=attributes
+        )
+    except ValueError as exc:
+        logging.error(str(exc))
+        raise typer.Exit(code=2) from exc
+    print(_pprint(result, out_format))
+
+
+@app.command()
+@_handle_errors
+def sid_history(
+    base: str | None = None,
+    limit: int = 2000,
+    domain: str | None = None,
+    config_file: str | None = None,
+    out_format: OutFormat = OutFormat.jsonl,
+    attributes: list[str] | None = None,
+):
+    """Risk: find objects with a populated sIDHistory."""
+    config, conn = _connect(domain, config_file)
+    result = msad.find_sid_history(conn, base or config.base, limit=limit, attributes=attributes)
     print(_pprint(result, out_format))
 
 

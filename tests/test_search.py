@@ -14,6 +14,8 @@ from msad.search import (
     find_almost_locked_out,
     find_computers,
     find_computers_by_os,
+    find_computers_without_laps,
+    find_constrained_delegation,
     find_contacts,
     find_credentials_in_description,
     find_disabled_computers,
@@ -22,18 +24,22 @@ from msad.search import (
     find_expired_accounts,
     find_inactive_users,
     find_kerberos_preauth_not_required,
+    find_managed_service_accounts,
     find_must_change_password,
     find_never_expiring_accounts,
     find_not_delegated,
     find_obsolete_os_computers,
     find_ous,
     find_password_not_required,
+    find_rbcd,
     find_recently_created,
     find_recently_modified,
     find_security_groups,
     find_service_accounts,
     find_shadow_credentials,
+    find_sid_history,
     find_stale_computers,
+    find_unconstrained_delegation,
     find_users,
     find_users_without_email,
     get_by_dn,
@@ -641,3 +647,134 @@ def test_find_obsolete_os_computers_filter(conn) -> None:
     assert f.startswith("(&(objectCategory=Computer)(|")
     for pattern in ["Windows 2000*", "Windows XP*", "Windows Vista*", "Windows 7*", "Windows 8*"]:
         assert f"(operatingSystem={pattern})" in f
+
+
+def test_search_defaults_pass_no_extra_options(conn) -> None:
+    search(conn, "DC=example,DC=com", "(cn=x)")
+    last = conn.searches[-1]
+    assert last.search_scope is None
+    assert last.paged_size is None
+    assert last.controls is None
+
+
+@pytest.mark.parametrize(
+    ("scope", "expected"),
+    [("base", ldap3.BASE), ("level", ldap3.LEVEL), ("onelevel", ldap3.LEVEL), ("SUBTREE", None)],
+)
+def test_search_scope(conn, scope, expected) -> None:
+    search(conn, "DC=example,DC=com", "(cn=x)", scope=scope)
+    assert conn.searches[-1].search_scope == expected
+
+
+def test_search_invalid_scope_raises(conn) -> None:
+    with pytest.raises(ValueError, match="Invalid scope"):
+        search(conn, "DC=example,DC=com", "(cn=x)", scope="galaxy")
+
+
+def test_search_page_size(conn) -> None:
+    search(conn, "DC=example,DC=com", "(cn=x)", page_size=500)
+    assert conn.searches[-1].paged_size == 500
+
+
+def test_search_include_deleted_adds_control(conn) -> None:
+    search(conn, "DC=example,DC=com", "(isDeleted=TRUE)", include_deleted=True)
+    assert conn.searches[-1].controls == [("1.2.840.113556.1.4.417", True, None)]
+
+
+def test_search_sort_by(conn, make_entry) -> None:
+    conn.queue(
+        [
+            make_entry({"cn": "b", "n": 10}),
+            make_entry({"cn": "A", "n": 9}),
+            make_entry({"n": 1}),
+            make_entry({"cn": ["c"], "n": 2}),
+        ]
+    )
+    assert [e.get("cn") for e in search(conn, "DC=x", "(a=b)", sort_by="cn")] == [
+        "A",
+        "b",
+        ["c"],
+        None,
+    ]
+    conn.queue([make_entry({"n": 10}), make_entry({"n": 9})])
+    assert [e["n"] for e in search(conn, "DC=x", "(a=b)", sort_by="n", reverse=True)] == [10, 9]
+
+
+def test_find_unconstrained_delegation_excludes_dcs_by_default(conn) -> None:
+    find_unconstrained_delegation(conn, "dc=x")
+    f = conn.last_filter
+    assert "(userAccountControl:1.2.840.113556.1.4.803:=524288)" in f
+    assert "(!(userAccountControl:1.2.840.113556.1.4.803:=8192))" in f
+
+
+def test_find_unconstrained_delegation_include_dcs(conn) -> None:
+    find_unconstrained_delegation(conn, "dc=x", include_domain_controllers=True)
+    assert "8192" not in conn.last_filter
+
+
+def test_find_constrained_delegation_filter(conn) -> None:
+    find_constrained_delegation(conn, "dc=x")
+    assert conn.last_filter == "(msDS-AllowedToDelegateTo=*)"
+    assert "msDS-AllowedToDelegateTo" in conn.searches[-1].attributes
+
+
+def test_find_rbcd_filter(conn) -> None:
+    find_rbcd(conn, "dc=x")
+    assert conn.last_filter == "(msDS-AllowedToActOnBehalfOfOtherIdentity=*)"
+
+
+def test_find_computers_without_laps_filter(conn) -> None:
+    find_computers_without_laps(conn, "dc=x")
+    f = conn.last_filter
+    assert "(objectCategory=computer)" in f
+    assert "(!(userAccountControl:1.2.840.113556.1.4.803:=2))" in f
+    assert "(!(userAccountControl:1.2.840.113556.1.4.803:=8192))" in f
+    assert "(!(ms-Mcs-AdmPwdExpirationTime=*))" in f
+    assert "(!(msLAPS-PasswordExpirationTime=*))" in f
+    # Coverage only: never ask for the password attributes.
+    assert not any("Pwd" in a and "Time" not in a for a in conn.searches[-1].attributes)
+
+
+def test_find_computers_without_laps_include_dcs(conn) -> None:
+    find_computers_without_laps(conn, "dc=x", include_domain_controllers=True)
+    assert "8192" not in conn.last_filter
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected"),
+    [
+        (
+            None,
+            "(|(objectClass=msDS-GroupManagedServiceAccount)"
+            "(objectClass=msDS-ManagedServiceAccount))",
+        ),
+        ("gmsa", "(objectClass=msDS-GroupManagedServiceAccount)"),
+        ("MSA", "(objectClass=msDS-ManagedServiceAccount)"),
+    ],
+)
+def test_find_managed_service_accounts_kind(conn, kind, expected) -> None:
+    find_managed_service_accounts(conn, "dc=x", kind=kind)
+    assert conn.last_filter == expected
+    assert "msDS-ManagedPassword" not in conn.searches[-1].attributes
+
+
+def test_find_managed_service_accounts_invalid_kind(conn) -> None:
+    with pytest.raises(ValueError, match="Invalid kind"):
+        find_managed_service_accounts(conn, "dc=x", kind="nope")
+
+
+def test_find_sid_history_filter(conn) -> None:
+    find_sid_history(conn, "dc=x")
+    assert conn.last_filter == "(sIDHistory=*)"
+
+
+def test_search_enforces_limit_across_pages(conn, make_entry) -> None:
+    # ldap3 applies size_limit per page; search() must cap the total itself.
+    conn.queue([make_entry({"cn": str(i)}) for i in range(10)])
+    result = search(conn, "DC=x", "(a=b)", limit=4)
+    assert [e["cn"] for e in result] == ["0", "1", "2", "3"]
+
+
+def test_search_limit_zero_means_unlimited(conn, make_entry) -> None:
+    conn.queue([make_entry({"cn": str(i)}) for i in range(10)])
+    assert len(search(conn, "DC=x", "(a=b)", limit=0)) == 10

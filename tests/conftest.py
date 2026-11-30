@@ -27,6 +27,9 @@ class RecordedSearch:
     search_filter: str
     size_limit: int
     attributes: Any
+    search_scope: Any = None
+    paged_size: int | None = None
+    controls: Any = None
 
 
 def _entry(attributes: dict[str, Any], dn: str = "CN=x,DC=example,DC=com") -> dict[str, Any]:
@@ -44,9 +47,20 @@ class _Standard:
         search_filter: str,
         size_limit: int = 0,
         attributes: Any = None,
+        search_scope: Any = None,
+        paged_size: int | None = None,
+        controls: Any = None,
     ):
         self._conn.searches.append(
-            RecordedSearch(search_base, search_filter, size_limit, attributes)
+            RecordedSearch(
+                search_base,
+                search_filter,
+                size_limit,
+                attributes,
+                search_scope,
+                paged_size,
+                controls,
+            )
         )
         # Pop the next canned response, or return [] if none queued.
         if self._conn.responses:

@@ -17,6 +17,8 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 import datetime
 import logging
+from collections.abc import Mapping
+from typing import Any
 
 import ldap3
 from ldap3.core.exceptions import LDAPExceptionError
@@ -122,12 +124,40 @@ def escape_pattern(value: str) -> str:
     return escape_filter_chars(value).replace("\\2a", "*")
 
 
+SHOW_DELETED_OID = "1.2.840.113556.1.4.417"
+
+_SCOPES: dict[str, str] = {
+    "base": ldap3.BASE,
+    "level": ldap3.LEVEL,
+    "onelevel": ldap3.LEVEL,
+    "subtree": ldap3.SUBTREE,
+}
+
+
+def _sort_key(entry: Mapping[str, Any], attribute: str) -> tuple[bool, int, float, str]:
+    """Sort key for one entry: missing values last, numbers numerically, rest as text."""
+    value = entry.get(attribute)
+    if isinstance(value, list):
+        value = value[0] if value else None
+    if value is None or value == "":
+        return (True, 0, 0.0, "")
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return (False, 0, float(value), "")
+    return (False, 1, 0.0, str(value).lower())
+
+
 def search(
     conn: LdapConnection,
     base: str,
     search_filter: str,
     limit: int = 0,
     attributes: Attributes = None,
+    *,
+    scope: str = "subtree",
+    page_size: int | None = None,
+    sort_by: str | None = None,
+    reverse: bool = False,
+    include_deleted: bool = False,
 ) -> LdapEntries:
     """Run a paged LDAP search and return the matching entries' attributes.
 
@@ -143,17 +173,57 @@ def search(
         search_filter: a raw LDAP filter.
         limit: max number of entries (0 = no limit).
         attributes: attributes to fetch (None = all attributes).
+        scope: ``"subtree"`` (default), ``"level"`` (direct children only,
+            alias ``"onelevel"``) or ``"base"`` (the base object only).
+        page_size: entries per LDAP page (None = ldap3 default, 100). AD
+            caps a page at ``MaxPageSize`` (default 1000).
+        sort_by: attribute to sort the result by, client-side and
+            case-insensitive; numbers sort numerically and entries lacking
+            it come last (first with ``reverse``). Applied after
+            ``limit``, so it orders the returned entries, not the whole
+            directory.
+        reverse: reverse the ``sort_by`` order.
+        include_deleted: also return tombstoned/deleted objects (adds the
+            LDAP_SERVER_SHOW_DELETED control). Search ``CN=Deleted Objects``
+            under the domain NC to list only deleted objects.
 
     Returns:
         A list of entries, each a dict of attribute name -> value(s).
+
+    Raises:
+        ValueError: if ``scope`` is not one of the supported values.
     """
     effective_attributes = attributes if attributes else ldap3.ALL_ATTRIBUTES
+    try:
+        ldap_scope = _SCOPES[scope.lower()]
+    except KeyError:
+        raise ValueError(f"Invalid scope {scope!r}: use one of {sorted(_SCOPES)}") from None
+
+    # Only pass non-default options so plain searches call paged_search
+    # exactly as before.
+    options: dict[str, Any] = {}
+    if ldap_scope != ldap3.SUBTREE:
+        options["search_scope"] = ldap_scope
+    if page_size:
+        options["paged_size"] = page_size
+    if include_deleted:
+        options["controls"] = [(SHOW_DELETED_OID, True, None)]
 
     resultgenerator = conn.extend.standard.paged_search(
-        base, search_filter, size_limit=limit, attributes=effective_attributes
+        base, search_filter, size_limit=limit, attributes=effective_attributes, **options
     )
-    result = list(resultgenerator)
-    entries = [r["attributes"] for r in result if "dn" in r]
+    # ldap3 applies ``size_limit`` to each page, not to the whole search, so
+    # a limit above the page size would be ignored. Enforce it here, and stop
+    # consuming the generator (i.e. stop requesting pages) once reached.
+    entries = []
+    for item in resultgenerator:
+        if "dn" not in item:
+            continue
+        entries.append(item["attributes"])
+        if limit and len(entries) >= limit:
+            break
+    if sort_by:
+        entries.sort(key=lambda e: _sort_key(e, sort_by), reverse=reverse)
     logging.debug(entries)
     return entries
 
@@ -1224,6 +1294,245 @@ def find_shadow_credentials(
         search_filter,
         limit=limit,
         attributes=attributes or DEFAULT_SHADOW_CREDENTIALS_ATTRIBUTES,
+    )
+
+
+#: Attributes returned by the Kerberos delegation checks.
+DEFAULT_DELEGATION_ATTRIBUTES = [
+    "sAMAccountName",
+    "cn",
+    "objectClass",
+    "userAccountControl",
+    "servicePrincipalName",
+    "msDS-AllowedToDelegateTo",
+    "msDS-AllowedToActOnBehalfOfOtherIdentity",
+    "operatingSystem",
+    "lastLogonTimestamp",
+    "distinguishedName",
+]
+
+#: Attributes returned by :func:`find_managed_service_accounts`. The managed
+#: password itself (``msDS-ManagedPassword``) is deliberately never requested.
+DEFAULT_MANAGED_SERVICE_ACCOUNT_ATTRIBUTES = [
+    "sAMAccountName",
+    "cn",
+    "objectClass",
+    "userAccountControl",
+    "servicePrincipalName",
+    "msDS-ManagedPasswordInterval",
+    "msDS-GroupMSAMembership",
+    "pwdLastSet",
+    "whenCreated",
+    "distinguishedName",
+]
+
+DEFAULT_SID_HISTORY_ATTRIBUTES = [
+    "sAMAccountName",
+    "cn",
+    "objectClass",
+    "userAccountControl",
+    "sIDHistory",
+    "whenChanged",
+    "distinguishedName",
+]
+
+# userAccountControl bit tests (LDAP_MATCHING_RULE_BIT_AND).
+_UAC_AND = "userAccountControl:1.2.840.113556.1.4.803:"
+_UAC_DISABLED = f"({_UAC_AND}=2)"
+_UAC_DOMAIN_CONTROLLER = f"({_UAC_AND}=8192)"
+_UAC_TRUSTED_FOR_DELEGATION = f"({_UAC_AND}=524288)"
+
+
+def find_unconstrained_delegation(
+    conn: LdapConnection,
+    base: str,
+    *,
+    include_domain_controllers: bool = False,
+    limit: int = 0,
+    attributes: Attributes = None,
+) -> LdapEntries:
+    """Find accounts trusted for unconstrained Kerberos delegation.
+
+    Matches the ``TRUSTED_FOR_DELEGATION`` UAC flag (524288) on users and
+    computers. Such an account receives (and can reuse) the TGT of every
+    principal that authenticates to it, so any non-DC match is a high-value
+    target. Domain controllers always have the flag and are excluded unless
+    ``include_domain_controllers`` is True.
+
+    Returns:
+        A list of matching entries (``DEFAULT_DELEGATION_ATTRIBUTES`` if none given).
+    """
+    dc_exclusion = "" if include_domain_controllers else f"(!{_UAC_DOMAIN_CONTROLLER})"
+    search_filter = (
+        f"(&(|(objectCategory=person)(objectCategory=computer)){_UAC_TRUSTED_FOR_DELEGATION}"
+        f"{dc_exclusion})"
+    )
+    return search(
+        conn,
+        base,
+        search_filter,
+        limit=limit,
+        attributes=attributes or DEFAULT_DELEGATION_ATTRIBUTES,
+    )
+
+
+def find_constrained_delegation(
+    conn: LdapConnection,
+    base: str,
+    *,
+    limit: int = 0,
+    attributes: Attributes = None,
+) -> LdapEntries:
+    """Find accounts configured for constrained delegation.
+
+    Matches objects with ``msDS-AllowedToDelegateTo`` set, i.e. the services
+    the account may delegate to. ``userAccountControl_decoded`` (see
+    :func:`msad.decode.decode_entry`) shows whether protocol transition
+    (``TRUSTED_TO_AUTH_FOR_DELEGATION``) is also enabled, which lets the
+    account impersonate users without their involvement.
+
+    Returns:
+        A list of matching entries (``DEFAULT_DELEGATION_ATTRIBUTES`` if none given).
+    """
+    return search(
+        conn,
+        base,
+        "(msDS-AllowedToDelegateTo=*)",
+        limit=limit,
+        attributes=attributes or DEFAULT_DELEGATION_ATTRIBUTES,
+    )
+
+
+def find_rbcd(
+    conn: LdapConnection,
+    base: str,
+    *,
+    limit: int = 0,
+    attributes: Attributes = None,
+) -> LdapEntries:
+    """Find objects with Resource-Based Constrained Delegation configured.
+
+    Matches ``msDS-AllowedToActOnBehalfOfOtherIdentity=*``. The attribute is
+    a binary security descriptor naming who may delegate to the object; it is
+    returned raw. Unexpected RBCD entries are a known privilege-escalation
+    path (anyone who can write the attribute can impersonate users to it).
+
+    Returns:
+        A list of matching entries (``DEFAULT_DELEGATION_ATTRIBUTES`` if none given).
+    """
+    return search(
+        conn,
+        base,
+        "(msDS-AllowedToActOnBehalfOfOtherIdentity=*)",
+        limit=limit,
+        attributes=attributes or DEFAULT_DELEGATION_ATTRIBUTES,
+    )
+
+
+def find_computers_without_laps(
+    conn: LdapConnection,
+    base: str,
+    *,
+    include_domain_controllers: bool = False,
+    limit: int = 0,
+    attributes: Attributes = None,
+) -> LdapEntries:
+    """Find enabled computers with no LAPS password expiration time.
+
+    A computer managed by LAPS has either ``ms-Mcs-AdmPwdExpirationTime``
+    (legacy LAPS) or ``msLAPS-PasswordExpirationTime`` (Windows LAPS). Enabled
+    computers with neither are not covered. Only the coverage state is
+    queried: passwords are never requested. Domain controllers are excluded
+    unless ``include_domain_controllers`` is True.
+
+    Note:
+        If the LAPS schema extension is not installed, every enabled
+        computer matches.
+
+    Returns:
+        A list of computer entries (default computer attributes if none given).
+    """
+    dc_exclusion = "" if include_domain_controllers else f"(!{_UAC_DOMAIN_CONTROLLER})"
+    search_filter = (
+        f"(&(objectCategory=computer)(!{_UAC_DISABLED}){dc_exclusion}"
+        "(!(ms-Mcs-AdmPwdExpirationTime=*))(!(msLAPS-PasswordExpirationTime=*)))"
+    )
+    return search(
+        conn,
+        base,
+        search_filter,
+        limit=limit,
+        attributes=attributes or DEFAULT_COMPUTER_ATTRIBUTES,
+    )
+
+
+def find_managed_service_accounts(
+    conn: LdapConnection,
+    base: str,
+    *,
+    kind: str | None = None,
+    limit: int = 0,
+    attributes: Attributes = None,
+) -> LdapEntries:
+    """Find managed service accounts (gMSA and/or sMSA).
+
+    Args:
+        kind: ``"gmsa"`` (group managed), ``"msa"`` (standalone managed) or
+            None for both.
+
+    ``msDS-GroupMSAMembership`` (gMSA only) is the security descriptor
+    listing the principals allowed to retrieve the password. The password
+    attribute itself is never requested.
+
+    Raises:
+        ValueError: if ``kind`` is not ``gmsa``, ``msa`` or None.
+
+    Returns:
+        A list of matching entries (``DEFAULT_MANAGED_SERVICE_ACCOUNT_ATTRIBUTES``
+        if none given).
+    """
+    classes = {
+        "gmsa": "msDS-GroupManagedServiceAccount",
+        "msa": "msDS-ManagedServiceAccount",
+    }
+    if kind is None:
+        class_filter = "".join(f"(objectClass={c})" for c in classes.values())
+        class_filter = f"(|{class_filter})"
+    elif kind.lower() in classes:
+        class_filter = f"(objectClass={classes[kind.lower()]})"
+    else:
+        raise ValueError(f"Invalid kind {kind!r}: use 'gmsa', 'msa' or None")
+    return search(
+        conn,
+        base,
+        class_filter,
+        limit=limit,
+        attributes=attributes or DEFAULT_MANAGED_SERVICE_ACCOUNT_ATTRIBUTES,
+    )
+
+
+def find_sid_history(
+    conn: LdapConnection,
+    base: str,
+    *,
+    limit: int = 0,
+    attributes: Attributes = None,
+) -> LdapEntries:
+    """Find objects with a populated ``sIDHistory``.
+
+    ``sIDHistory`` is set by domain migrations and grants the old SIDs'
+    access to the account. Leftover values are an audit finding, and a
+    privileged SID in it is a known persistence/escalation technique.
+
+    Returns:
+        A list of matching entries (``DEFAULT_SID_HISTORY_ATTRIBUTES`` if none given).
+    """
+    return search(
+        conn,
+        base,
+        "(sIDHistory=*)",
+        limit=limit,
+        attributes=attributes or DEFAULT_SID_HISTORY_ATTRIBUTES,
     )
 
 

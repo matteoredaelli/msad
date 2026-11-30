@@ -314,6 +314,30 @@ msad not-delegated
 # Accounts whose expiration is set to "never", or whose expiration date has passed
 msad never-expiring-accounts
 msad expired-accounts
+
+# Kerberos delegation (DCs are excluded from the unconstrained check by default)
+msad unconstrained-delegation
+msad constrained-delegation
+msad rbcd
+
+# Enabled computers with no LAPS expiration time (coverage only, no passwords)
+msad computers-without-laps
+
+# gMSA / sMSA accounts, and leftover sIDHistory from migrations
+msad managed-service-accounts --kind gmsa
+msad sid-history
+```
+
+Other listing commands: `disabled-users`, `locked-users`, `never-expires-password`,
+`domain-controllers`, `empty-groups`, `sites`, `computer-os-summary`, `get-dn`,
+`password-changed-in-days` and `unlock-user`.
+
+`msad search` accepts `--base`, `--scope base|level|subtree`, `--page-size`,
+`--sort-by ATTR [--reverse]` and `--include-deleted` (also returns deleted objects):
+
+```bash
+msad search "(isDeleted=TRUE)" --include-deleted --base "DC=example,DC=com"
+msad search "(objectClass=organizationalUnit)" --scope level --sort-by name
 ```
 
 ### Groups and membership
